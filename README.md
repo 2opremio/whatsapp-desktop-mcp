@@ -108,6 +108,10 @@ This removes the server from Claude Code and Claude Desktop and deletes its file
 
 WhatsApp for Mac stores your chats in a SQLite database at `~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite`. `server.py` is an [MCP](https://modelcontextprotocol.io) server that Claude starts when it needs it. It opens that file in read-only mode and answers Claude's tool calls with text and, for photos, images. It only works with the native WhatsApp for Mac app, not WhatsApp Web.
 
+### ZapFast
+
+If you use ZapFast, pass `source: "zapfast"` to `list_chats`, `read_chat` or `search_messages` to read its archive instead. ZapFast keeps its own copy of your history, which can be newer than WhatsApp for Mac's, and it shows each group sender's phone number. Its archive is encrypted with SQLCipher, so this needs the `sqlcipher` CLI (`brew install sqlcipher`). The key comes from the macOS Keychain: the first time, macOS asks whether `security` may read it, so click Always Allow. The server opens the archive read-only and passes the key on stdin, never on the command line. `get_images` and `transcribe_audio` work only with WhatsApp for Mac.
+
 ### Why not WhatsApp Web?
 
 WhatsApp Web keeps your chats inside the browser, and in a form that is much harder to read. They sit in the browser's IndexedDB, where each message is stored as an opaque, encrypted blob rather than as text. Reading them would mean parsing each browser's storage format (Chrome, Arc, Edge and Brave lay it out differently, Safari differs again), recovering the key WhatsApp Web keeps in the browser, and redoing that work every time WhatsApp ships a web update. The alternative, injecting code into an open WhatsApp Web tab, only works while the tab is open and looks like the automation WhatsApp watches for. Installing WhatsApp for Mac takes a few minutes and avoids all of that.
