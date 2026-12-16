@@ -2,10 +2,10 @@
 """Read-only MCP server for the chats stored by WhatsApp for Mac.
 
 It reads ChatStorage.sqlite, the database the native WhatsApp for Mac app
-keeps in its group container. With source "zapfast" it reads ZapFast's
-SQLCipher archive instead, unlocked with the key ZapFast keeps in the macOS
-Keychain. It never writes to either, never connects to WhatsApp's servers,
-and cannot send messages.
+keeps in its group container. It never writes to it, never connects to
+WhatsApp's servers, and cannot send messages. Chats listed in
+~/.config/whatsapp-desktop-mcp/excluded_chats.txt (one JID or exact chat
+name per line, # for comments) are invisible to every tool.
 
 Standard library only (Python 3.9+, as shipped with the macOS Command Line
 Tools). Speaks MCP over stdio: newline-delimited JSON-RPC 2.0.
@@ -14,7 +14,6 @@ Tools). Speaks MCP over stdio: newline-delimited JSON-RPC 2.0.
     server.py --check     check that the database is readable
 """
 import base64
-import hashlib
 import json
 import os
 import shutil
@@ -24,11 +23,13 @@ import sys
 import tempfile
 from datetime import datetime
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CONTAINER = os.path.expanduser("~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared")
 DB = os.path.join(CONTAINER, "ChatStorage.sqlite")
 MEDIA_DIR = os.path.join(CONTAINER, "Message")
 TRANSCRIPTS = os.path.expanduser("~/Library/Caches/whatsapp-desktop-mcp")
+EXCLUDED_CHATS = os.path.expanduser("~/.config/whatsapp-desktop-mcp/excluded_chats.txt")
+DAY = 86400
 WHISPER_MODEL = os.environ.get("WHATSAPP_MCP_WHISPER_MODEL", os.path.expanduser("~/.cache/whisper/ggml-small.bin"))
 APPLE_EPOCH = 978307200  # WhatsApp stores dates as seconds since 2001-01-01 UTC
 PINNED_OFFSET = 3.2e10  # pinned chats get a last-message date about 1,000 years ahead
@@ -36,8 +37,6 @@ MAX_LIMIT = 500
 MAX_AUDIO = 5  # one call runs serially and blocks the server, so keep batches short
 MAX_IMAGES = 5
 IMAGE_SIDE = 1568  # longest side Claude uses without downscaling
-ZAPFAST_ACCOUNTS = os.path.expanduser("~/Library/Application Support/me.paolino.zapfast/accounts")
-ZAPFAST_SERVICE = "rocks.zapfast.ZapFast"  # ZapFast's Keychain service (src/archive/encryption.rs)
 
 MEDIA = {1: "image", 2: "video", 3: "audio", 4: "contact", 5: "location", 8: "document", 15: "sticker"}
 SYSTEM_TYPES = (6, 10)  # group events and system notices
@@ -128,15 +127,38 @@ def fmt_message(row, with_chat=False):
     return "%s %s%s: %s" % (fmt_date(row["date"]), chat, row["sender"], body.replace("\n", "\n    "))
 
 
+def excluded_chats():
+    """JIDs and exact chat names the user never wants Claude to see. No file means nothing is excluded."""
+    try:
+        with open(EXCLUDED_CHATS, encoding="utf-8") as f:
+            lines = [line.split("#", 1)[0].strip() for line in f]
+    except FileNotFoundError:
+        return []
+    return [line for line in lines if line]
+
+
+def visible(alias):
+    """SQL condition (and its arguments) that hides excluded chats, for the ZWACHATSESSION row named alias."""
+    excluded = excluded_chats()
+    if not excluded:
+        return "", []
+    marks = ",".join("?" * len(excluded))
+    # COALESCE: NOT IN with a NULL on the left is NULL, which would hide chats that lack a name or JID.
+    sql = (" AND COALESCE(%s.ZCONTACTJID, '') NOT IN (%s) AND COALESCE(%s.ZPARTNERNAME, '') COLLATE NOCASE NOT IN (%s)"
+           % (alias, marks, alias, marks))
+    return sql, excluded + excluded
+
+
 def find_chat(con, chat):
-    """Exact JID or name first, then a unique partial name match."""
-    select = "SELECT Z_PK, ZPARTNERNAME name, ZCONTACTJID jid FROM ZWACHATSESSION WHERE ZREMOVED = 0 AND "
+    """Exact JID or name first, then a unique partial name match. Excluded chats never match."""
+    hidden, hidden_args = visible("c")
+    select = "SELECT Z_PK, ZPARTNERNAME name, ZCONTACTJID jid FROM ZWACHATSESSION c WHERE ZREMOVED = 0" + hidden + " AND "
     exact = con.execute(select + "(ZCONTACTJID = ? OR ZPARTNERNAME = ? COLLATE NOCASE) ORDER BY ZLASTMESSAGE DESC",
-                        (chat, chat)).fetchone()
+                        hidden_args + [chat, chat]).fetchone()
     if exact:
         return exact
     rows = con.execute(select + "ZPARTNERNAME LIKE ? ESCAPE '\\' ORDER BY ZLASTMESSAGE DESC LIMIT 10",
-                       (like(chat),)).fetchall()
+                       hidden_args + [like(chat)]).fetchall()
     if len(rows) == 1:
         return rows[0]
     if not rows:
@@ -145,49 +167,64 @@ def find_chat(con, chat):
                     % (chat, "\n".join("%s | %s" % (r["name"], r["jid"]) for r in rows)))
 
 
-def list_chats(query="", limit=30, include_archived=True, source="whatsapp"):
-    if source == "zapfast":
-        return zf_list_chats(query, limit, include_archived)
+def fmt_chat(r):
+    flags = "".join(f for f, on in ((" | pinned", r["pinned"]), (" | archived", r["archived"])) if on)
+    return "%s | %s | %s | last %s | unread %s%s" % (
+        r["name"], SESSION.get(r["kind"], r["kind"]), r["jid"], fmt_date(r["last"]), r["unread"], flags)
+
+
+CHATS = """SELECT c.ZPARTNERNAME name, c.ZCONTACTJID jid, c.ZSESSIONTYPE kind, m.ZMESSAGEDATE last,
+  c.ZUNREADCOUNT unread, c.ZARCHIVED archived, c.ZLASTMESSAGEDATE > m.ZMESSAGEDATE + %s pinned
+FROM ZWACHATSESSION c JOIN ZWAMESSAGE m ON m.Z_PK = c.ZLASTMESSAGE
+WHERE c.ZREMOVED = 0""" % PINNED_OFFSET
+
+
+def list_chats(query="", limit=30, include_archived=True):
+    hidden, hidden_args = visible("c")
     with connect() as con:
         rows = con.execute(
-            """SELECT c.ZPARTNERNAME name, c.ZCONTACTJID jid, c.ZSESSIONTYPE kind, m.ZMESSAGEDATE last,
-              c.ZUNREADCOUNT unread, c.ZARCHIVED archived, c.ZLASTMESSAGEDATE > m.ZMESSAGEDATE + ? pinned
-            FROM ZWACHATSESSION c JOIN ZWAMESSAGE m ON m.Z_PK = c.ZLASTMESSAGE
-            WHERE c.ZREMOVED = 0 AND (c.ZPARTNERNAME LIKE ? ESCAPE '\\' OR c.ZCONTACTJID LIKE ? ESCAPE '\\')
+            CHATS + hidden + """ AND (c.ZPARTNERNAME LIKE ? ESCAPE '\\' OR c.ZCONTACTJID LIKE ? ESCAPE '\\')
               AND (? OR c.ZARCHIVED = 0)
             ORDER BY m.ZMESSAGEDATE DESC LIMIT ?""",
-            (PINNED_OFFSET, like(query), like(query), bool(include_archived), clamp(limit)),
+            hidden_args + [like(query), like(query), bool(include_archived), clamp(limit)],
         ).fetchall()
-    lines = []
-    for r in rows:
-        flags = "".join(f for f, on in ((" | pinned", r["pinned"]), (" | archived", r["archived"])) if on)
-        lines.append("%s | %s | %s | last %s | unread %s%s" % (
-            r["name"], SESSION.get(r["kind"], r["kind"]), r["jid"], fmt_date(r["last"]), r["unread"], flags))
-    return ("\n".join(lines) + more_note(rows, limit, "Raise limit or filter with query.")) or "No chats match."
+    return ("\n".join(fmt_chat(r) for r in rows) + more_note(rows, limit, "Raise limit or filter with query.")) or "No chats match."
 
 
-def read_chat(chat, limit=100, since="", until="", source="whatsapp"):
-    if source == "zapfast":
-        return zf_read_chat(chat, limit, since, until)
+def pending_replies(days=7, include_groups=False, limit=30):
+    """Chats whose latest message is from someone else: candidates for a reply."""
+    hidden, hidden_args = visible("c")
+    kinds = (0, 1) if include_groups else (0,)
+    since = datetime.now().timestamp() - APPLE_EPOCH - int(days) * DAY
+    with connect() as con:
+        rows = con.execute(
+            CHATS + hidden + """ AND m.ZISFROMME = 0 AND m.ZMESSAGETYPE NOT IN %s AND c.ZARCHIVED = 0
+              AND c.ZSESSIONTYPE IN (%s) AND m.ZMESSAGEDATE >= ?
+            ORDER BY m.ZMESSAGEDATE DESC LIMIT ?""" % (SYSTEM_TYPES, ",".join(map(str, kinds))),
+            hidden_args + [since, clamp(limit)],
+        ).fetchall()
+    return ("\n".join(fmt_chat(r) for r in rows) + more_note(rows, limit, "Raise limit or lower days.")) or "Nothing waiting for a reply."
+
+
+def read_chat(chat, limit=100, since="", until=""):
     with connect() as con:
         found = find_chat(con, chat)
         sql, args = MESSAGES + " AND m.ZCHATSESSION = ?", [found["Z_PK"]]
         if since:
             sql, args = sql + " AND m.ZMESSAGEDATE >= ?", args + [parse_date(since)]
         if until:
-            sql, args = sql + " AND m.ZMESSAGEDATE < ?", args + [parse_date(until) + 86400]
+            sql, args = sql + " AND m.ZMESSAGEDATE < ?", args + [parse_date(until) + DAY]
         rows = con.execute(sql + " ORDER BY m.ZMESSAGEDATE DESC LIMIT ?", args + [clamp(limit)]).fetchall()
     head = "Chat: %s (%s), %d messages, oldest first\n" % (found["name"], found["jid"], len(rows))
     tail = more_note(rows, limit, "Raise limit or use since/until for older messages.")
     return head + "\n".join(fmt_message(r) for r in reversed(rows)) + tail
 
 
-def search_messages(query, chat="", limit=50, since="", source="whatsapp"):
-    if source == "zapfast":
-        return zf_search_messages(query, chat, limit, since)
+def search_messages(query, chat="", limit=50, since=""):
+    hidden, hidden_args = visible("c")
     with connect() as con:
-        sql = MESSAGES + " AND (m.ZTEXT LIKE ? ESCAPE '\\' OR i.ZTITLE LIKE ? ESCAPE '\\')"
-        args = [like(query), like(query)]
+        sql = MESSAGES + hidden + " AND (m.ZTEXT LIKE ? ESCAPE '\\' OR i.ZTITLE LIKE ? ESCAPE '\\')"
+        args = hidden_args + [like(query), like(query)]
         if chat:
             sql, args = sql + " AND m.ZCHATSESSION = ?", args + [find_chat(con, chat)["Z_PK"]]
         if since:
@@ -198,159 +235,13 @@ def search_messages(query, chat="", limit=50, since="", source="whatsapp"):
     return "\n".join(fmt_message(r, with_chat=True) for r in rows) + more_note(rows, limit, "Raise limit or narrow with chat/since.")
 
 
-# ---- ZapFast: its archive is SQLCipher, so it is read through the sqlcipher CLI ----
-
-_zapfast = {}  # archive path and key, read once per server process
-
-
-def zapfast_archive():
-    """Path and raw key of the first ZapFast account's archive."""
-    if not _zapfast:
-        # shortcut: reads only the first account folder; add an account argument if a second one appears
-        folders = sorted(os.listdir(ZAPFAST_ACCOUNTS)) if os.path.isdir(ZAPFAST_ACCOUNTS) else []
-        folder = next((os.path.realpath(os.path.join(ZAPFAST_ACCOUNTS, f)) for f in folders
-                       if os.path.exists(os.path.join(ZAPFAST_ACCOUNTS, f, "archive.db"))), None)
-        if not folder:
-            raise UserError("ZapFast has no archive at %s. Is ZapFast installed and linked?" % ZAPFAST_ACCOUNTS)
-        if not find_tool("sqlcipher"):
-            raise UserError("Reading ZapFast needs the sqlcipher CLI. Run: brew install sqlcipher")
-        # ZapFast names the Keychain item after the SHA-256 of the account folder's real path.
-        account = "archive-" + hashlib.sha256(folder.encode()).hexdigest()
-        r = subprocess.run(["/usr/bin/security", "find-generic-password", "-s", ZAPFAST_SERVICE, "-a", account, "-w"],
-                           capture_output=True, timeout=120)
-        secret = r.stdout.rstrip(b"\n")
-        if r.returncode or not secret:
-            raise UserError("Could not read ZapFast's archive key from the Keychain. Run this again and click "
-                            "Always Allow when macOS asks.")
-        # security prints a binary password as hex; a printable one comes back raw.
-        key = secret.decode() if len(secret) == 64 else secret.hex()
-        if len(key) != 64:
-            raise UserError("ZapFast's archive key in the Keychain is not 32 bytes.")
-        _zapfast.update(path=os.path.join(folder, "archive.db"), key=key)
-    return _zapfast["path"], _zapfast["key"]
-
-
-def lit(value):
-    """SQL literal: the sqlcipher CLI takes no bound parameters."""
-    if isinstance(value, (int, float)) and not isinstance(value, bool):
-        return str(int(value))
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def zapfast_query(sql):
-    """Run one SELECT on ZapFast's archive, read-only, and return its rows as dicts."""
-    path, key = zapfast_archive()
-    # The key goes through stdin, never argv, where any process could read it.
-    script = '.output /dev/null\nPRAGMA key = "x\'%s\'";\n.output stdout\n.mode json\n%s;\n' % (key, sql)
-    r = subprocess.run([find_tool("sqlcipher"), "-readonly", "-bail", path], input=script.encode(),
-                       capture_output=True, timeout=300)
-    if r.returncode:
-        error = r.stderr.decode("utf-8", "replace").replace(key, "<key>").strip()
-        if "busy" in error or "locked" in error:
-            raise UserError(BUSY_HELP % error)
-        raise UserError("Could not read ZapFast's archive (%s)." % error)
-    out = r.stdout.decode("utf-8").strip()
-    return json.loads(out) if out else []
-
-
-def zf_date(seconds):
-    return datetime.fromtimestamp(seconds).strftime("%Y-%m-%d %H:%M") if seconds else ""
-
-
-def zf_day(text, plus=0):
-    """'YYYY-MM-DD' in local time -> Unix seconds."""
-    try:
-        return int(datetime.strptime(text, "%Y-%m-%d").timestamp()) + plus
-    except ValueError:
-        raise UserError("Dates must look like 2026-01-31, got %r." % text)
-
-
-def zf_find_chat(chat):
-    rows = zapfast_query("SELECT id, name FROM chats WHERE id = %s OR name = %s COLLATE NOCASE "
-                         "ORDER BY last_activity DESC LIMIT 1" % (lit(chat), lit(chat)))
-    if rows:
-        return rows[0]
-    rows = zapfast_query("SELECT id, name FROM chats WHERE name LIKE %s ESCAPE '\\' "
-                         "ORDER BY last_activity DESC LIMIT 10" % lit(like(chat)))
-    if len(rows) == 1:
-        return rows[0]
-    if not rows:
-        raise UserError("No ZapFast chat matches %r. Use list_chats with source zapfast to find it." % chat)
-    raise UserError("Several chats match %r. Call again with one of these JIDs:\n%s"
-                    % (chat, "\n".join("%s | %s" % (r["name"], r["id"]) for r in rows)))
-
-
-# A @lid sender's phone number comes from the lids table; any other JID starts with it.
-ZF_MESSAGES = """
-WITH m AS (
-  SELECT m.*, CASE WHEN m.sender LIKE '%%@lid'
-                   THEN (SELECT pn FROM lids WHERE lid = substr(m.sender, 1, instr(m.sender, '@') - 1))
-                   ELSE substr(m.sender, 1, instr(m.sender, '@') - 1) END phone
-  FROM messages m
-  WHERE NOT EXISTS (SELECT 1 FROM message_removals r WHERE r.chat = m.chat AND r.id = m.id) %s
-  ORDER BY m.timestamp DESC LIMIT %d)
-SELECT m.timestamp, m.content, m.from_me, m.phone, c.name chat, c.kind,
-  COALESCE(NULLIF(ct.full_name, ''), NULLIF(ct.push_name, ''), NULLIF(m.sender_name, '')) name
-FROM m LEFT JOIN chats c ON c.id = m.chat LEFT JOIN contacts ct ON ct.id = m.phone || '@s.whatsapp.net'
-ORDER BY m.timestamp DESC"""
-
-
-def zf_fmt_message(row, with_chat=False):
-    try:
-        content = json.loads(row["content"])
-    except ValueError:
-        content = {}
-    kind = content.get("kind", "unknown")
-    text = content.get("text") or content.get("caption") or ""
-    body = text if kind == "text" else " ".join(filter(None, ["<%s>" % kind, text]))
-    if row["from_me"]:
-        sender = "me"
-    elif row["kind"] == "direct":
-        sender = row["chat"]
-    else:  # in groups, the number tells apart people with the same name
-        sender = " ".join(filter(None, [row["name"], "+%s" % row["phone"] if row["phone"] else ""])) or "?"
-    chat = "[%s] " % row["chat"] if with_chat else ""
-    return "%s %s%s: %s" % (zf_date(row["timestamp"]), chat, sender, body.replace("\n", "\n    "))
-
-
-def zf_list_chats(query, limit, include_archived):
-    rows = zapfast_query(
-        "SELECT id, name, kind, last_activity, unread, archived, pinned FROM chats "
-        "WHERE (name LIKE %s ESCAPE '\\' OR id LIKE %s ESCAPE '\\') AND (%d OR archived = 0) "
-        "ORDER BY last_activity DESC LIMIT %d" % (lit(like(query)), lit(like(query)), bool(include_archived), clamp(limit)))
-    lines = []
-    for r in rows:
-        flags = "".join(f for f, on in ((" | pinned", r["pinned"]), (" | archived", r["archived"])) if on)
-        lines.append("%s | %s | %s | last %s | unread %s%s" % (
-            r["name"], r["kind"], r["id"], zf_date(r["last_activity"]), r["unread"], flags))
-    return ("\n".join(lines) + more_note(rows, limit, "Raise limit or filter with query.")) or "No chats match."
-
-
-def zf_read_chat(chat, limit, since, until):
-    found = zf_find_chat(chat)
-    where = " AND m.chat = %s" % lit(found["id"])
-    if since:
-        where += " AND m.timestamp >= %d" % zf_day(since)
-    if until:
-        where += " AND m.timestamp < %d" % zf_day(until, 86400)
-    rows = zapfast_query(ZF_MESSAGES % (where, clamp(limit)))
-    head = "Chat: %s (%s), %d messages, oldest first\n" % (found["name"], found["id"], len(rows))
-    tail = more_note(rows, limit, "Raise limit or use since/until for older messages.")
-    return head + "\n".join(zf_fmt_message(r) for r in reversed(rows)) + tail
-
-
-def zf_search_messages(query, chat, limit, since):
-    pattern = lit(like(query))
-    where = (" AND (json_extract(m.content, '$.text') LIKE %s ESCAPE '\\'"
-             " OR json_extract(m.content, '$.caption') LIKE %s ESCAPE '\\')" % (pattern, pattern))
-    if chat:
-        where += " AND m.chat = %s" % lit(zf_find_chat(chat)["id"])
-    if since:
-        where += " AND m.timestamp >= %d" % zf_day(since)
-    rows = zapfast_query(ZF_MESSAGES % (where, clamp(limit)))
-    if not rows:
-        return "No messages match."
-    return "\n".join(zf_fmt_message(r, with_chat=True) for r in rows) + more_note(rows, limit, "Raise limit or narrow with chat/since.")
+def media_file(relative):
+    """Absolute path of a media file, refusing any path that escapes WhatsApp's media folder."""
+    root = os.path.realpath(MEDIA_DIR)
+    path = os.path.realpath(os.path.join(root, relative))
+    if not path.startswith(root + os.sep):
+        raise UserError("refusing media path outside WhatsApp's folder: %r" % relative)
+    return path
 
 
 def find_tool(name):
@@ -364,13 +255,15 @@ def transcribe(con, whisper, message_id):
     if os.path.exists(cached):
         with open(cached, encoding="utf-8") as f:
             return f.read()
+    hidden, hidden_args = visible("c")
     row = con.execute(
         """SELECT i.ZMEDIALOCALPATH path FROM ZWAMESSAGE m JOIN ZWAMEDIAITEM i ON i.Z_PK = m.ZMEDIAITEM
-        WHERE m.Z_PK = ? AND m.ZMESSAGETYPE = 3""", (message_id,)).fetchone()
+        JOIN ZWACHATSESSION c ON c.Z_PK = m.ZCHATSESSION
+        WHERE m.Z_PK = ? AND m.ZMESSAGETYPE = 3""" + hidden, [message_id] + hidden_args).fetchone()
     if not row:
         return "no audio message with this id"
-    audio = os.path.join(MEDIA_DIR, row["path"] or "")
-    if not row["path"] or not os.path.exists(audio):
+    audio = media_file(row["path"]) if row["path"] else ""
+    if not audio or not os.path.exists(audio):
         return "not downloaded yet: play it once in WhatsApp for Mac, then try again"
     with tempfile.TemporaryDirectory() as tmp:
         wav = os.path.join(tmp, "audio.wav")
@@ -380,7 +273,7 @@ def transcribe(con, whisper, message_id):
         out = subprocess.run([whisper, "-m", WHISPER_MODEL, "-l", "auto", "-nt", "-np", "-f", wav],
                              check=True, capture_output=True, text=True, timeout=900)
     text = " ".join(out.stdout.split()) or "(no speech detected)"
-    os.makedirs(TRANSCRIPTS, exist_ok=True)
+    os.makedirs(TRANSCRIPTS, mode=0o700, exist_ok=True)  # transcripts are message content: owner only
     with open(cached, "w", encoding="utf-8") as f:
         f.write(text)
     return text
@@ -390,9 +283,7 @@ def transcribe_audio(message_ids):
     whisper = find_tool("whisper-cli")
     if not whisper or not os.path.exists(WHISPER_MODEL):
         raise UserError(
-            "Audio transcription is not set up. Run the installer again with --audio:\n"
-            "curl -fsSL https://raw.githubusercontent.com/edsonboldrini/whatsapp-desktop-mcp/main/install.sh"
-            " | sh -s -- --audio")
+            "Audio transcription is not set up. Run the installer again with --audio: ./install.sh --audio")
     lines = []
     with connect() as con:
         for mid in message_ids[:MAX_AUDIO]:
@@ -400,19 +291,27 @@ def transcribe_audio(message_ids):
                 lines.append("#%d: %s" % (int(mid), transcribe(con, whisper, int(mid))))
             except (subprocess.SubprocessError, OSError) as e:  # one bad file must not lose the rest
                 lines.append("#%s: could not transcribe (%s)" % (mid, type(e).__name__))
+            except UserError as e:
+                lines.append("#%s: %s" % (mid, e))
     return "\n".join(lines)
 
 
 def get_images(message_ids):
     """Each image as a caption line plus the picture, scaled down with macOS's built-in sips."""
     content = []
+    hidden, hidden_args = visible("c")
     with connect() as con, tempfile.TemporaryDirectory() as tmp:
         for mid in message_ids[:MAX_IMAGES]:
-            row = con.execute(MESSAGES + " AND m.Z_PK = ? AND m.ZMESSAGETYPE = 1", (int(mid),)).fetchone()
-            path = os.path.join(MEDIA_DIR, row["media"]) if row and row["media"] else ""
+            row = con.execute(MESSAGES + hidden + " AND m.Z_PK = ? AND m.ZMESSAGETYPE = 1",
+                              hidden_args + [int(mid)]).fetchone()
+            try:
+                path = media_file(row["media"]) if row and row["media"] else ""
+            except UserError as e:
+                content.append({"type": "text", "text": "#%s: %s" % (mid, e)})
+                continue
             if not row:
                 note = "#%s: no image message with this id" % mid
-            elif not os.path.exists(path):
+            elif not path or not os.path.exists(path):
                 note = "#%s: not downloaded yet: open it once in WhatsApp for Mac, then try again" % mid
             else:
                 note = fmt_message(row, with_chat=True)
@@ -431,26 +330,29 @@ STR = {"type": "string"}
 INT = {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT}
 DATE = {"type": "string", "description": "YYYY-MM-DD, local time"}
 CHAT = {"type": "string", "description": "Chat name (or part of it) or JID, as shown by list_chats"}
-SOURCE = {"type": "string", "enum": ["whatsapp", "zapfast"],
-          "description": "whatsapp (default): WhatsApp for Mac. zapfast: the ZapFast app's archive, which may be "
-                         "more recent and shows group senders' phone numbers. Media ids work only with whatsapp."}
 TOOLS = {
     "list_chats": (
         list_chats,
         "List WhatsApp chats, most recent first, with type, JID, last message time and unread count. "
         "Filter by part of the name or JID.",
-        {"query": STR, "limit": INT, "include_archived": {"type": "boolean"}, "source": SOURCE}, []),
+        {"query": STR, "limit": INT, "include_archived": {"type": "boolean"}}, []),
+    "pending_replies": (
+        pending_replies,
+        "Chats whose latest message came from someone else in the last `days` days (default 7), most recent "
+        "first: candidates for a reply. One-to-one chats only unless include_groups is true.",
+        {"days": {"type": "integer", "minimum": 1, "maximum": 365}, "include_groups": {"type": "boolean"},
+         "limit": INT}, []),
     "read_chat": (
         read_chat,
         "Read the latest messages of one chat, oldest first. Limit to a date range with since/until. "
         "Media appears as <image #id>, <audio #id>, ... followed by its caption. Pass image ids to get_images "
         "to see the pictures and audio ids to transcribe_audio.",
-        {"chat": CHAT, "limit": INT, "since": DATE, "until": DATE, "source": SOURCE}, ["chat"]),
+        {"chat": CHAT, "limit": INT, "since": DATE, "until": DATE}, ["chat"]),
     "search_messages": (
         search_messages,
         "Find messages whose text or media caption contains the query (case-insensitive for plain letters), across all chats "
         "or in one chat. Newest first.",
-        {"query": STR, "chat": CHAT, "limit": INT, "since": DATE, "source": SOURCE}, ["query"]),
+        {"query": STR, "chat": CHAT, "limit": INT, "since": DATE}, ["query"]),
     "get_images": (
         get_images,
         "Show images, given the ids from <image #id>, with sender, time and caption. At most %d per call." % MAX_IMAGES,
@@ -536,17 +438,11 @@ def check():
         pass
     tools = handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]
     assert [t["name"] for t in tools] == list(TOOLS)
-    zapfast = "not installed"
-    if os.path.isdir(ZAPFAST_ACCOUNTS):
-        newest = zapfast_query("SELECT id FROM chats ORDER BY last_activity DESC LIMIT 1")[0]["id"]
-        assert " | " in list_chats(limit=1, source="zapfast")
-        assert read_chat(newest, limit=3, source="zapfast").startswith("Chat: ")
-        assert search_messages("zz-no-such-text-zz", source="zapfast") == "No messages match."
-        assert lit("it's") == "'it''s'" and lit(5) == "5"
-        zapfast = "%d messages readable" % zapfast_query("SELECT COUNT(*) n FROM messages")[0]["n"]
+    assert " | " in pending_replies(days=365, limit=1) or pending_replies(days=365) == "Nothing waiting for a reply."
     audio = "on" if find_tool("whisper-cli") and os.path.exists(WHISPER_MODEL) else "off (install with --audio)"
-    print("OK: %d chats, %d messages readable. ZapFast: %s. Audio transcription: %s."
-          % (n_chats, n_messages, zapfast, audio))
+    excluded = len(excluded_chats())
+    print("OK: %d chats, %d messages readable. Excluded chats: %d. Audio transcription: %s."
+          % (n_chats, n_messages, excluded, audio))
 
 
 if __name__ == "__main__":

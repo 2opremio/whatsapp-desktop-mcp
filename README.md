@@ -1,5 +1,7 @@
 # whatsapp-desktop-mcp
 
+Fork of [edsonboldrini/whatsapp-desktop-mcp](https://github.com/edsonboldrini/whatsapp-desktop-mcp) with ZapFast support removed, an installer that runs the reviewed checkout instead of downloading, excluded chats, and `pending_replies`.
+
 Let Claude read your WhatsApp chats on a Mac. Ask "What did I miss in the family group today?" or "Find the address Ana sent me last month", and Claude reads the answer from your own chat history.
 
 It reads the database that WhatsApp for Mac already keeps on your disk. Nothing to link, no QR code, no extra device on your account.
@@ -17,24 +19,15 @@ It reads the database that WhatsApp for Mac already keeps on your disk. Nothing 
 
 ## Install
 
-Run this in Terminal:
+Clone this repository, read `server.py` (one file, standard library only), then from the checkout run:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/edsonboldrini/whatsapp-desktop-mcp/main/install.sh | sh
+./install.sh
 ```
 
-The installer downloads `server.py` to `~/.local/share/whatsapp-desktop-mcp/`, checks that it can read your chats, and adds a `whatsapp` server to Claude Code and Claude Desktop. macOS may ask whether Terminal can access data from other apps: click **Allow**.
+The installer checks that it can read your chats and registers this checkout's `server.py` as a `whatsapp` server in Claude Code (if `claude` is on your PATH) and Claude Desktop. Nothing is downloaded, so what runs is exactly the code you read. macOS may ask whether Terminal can access data from other apps: click **Allow**.
 
 Then start a new Claude Code session, or quit and reopen Claude Desktop. macOS asks each app separately, so Claude Desktop shows the same prompt the first time it reads your chats.
-
-### Or paste this to Claude Code
-
-```text
-Install the WhatsApp MCP server from https://github.com/edsonboldrini/whatsapp-desktop-mcp.
-Read its README, then run the install command from the Install section.
-If macOS shows a permission prompt, tell me to click Allow and wait for me.
-When it finishes, tell me what the installer printed and what I need to restart.
-```
 
 ## Use
 
@@ -46,15 +39,26 @@ Ask in plain language. Some examples:
 - "Show me the photos Ana sent in the family group this week."
 - "Read the last 50 messages of the Project X group and list the open questions."
 
-Claude picks from five tools:
+Claude picks from six tools:
 
 | Tool | What it does |
 | --- | --- |
 | `list_chats` | Lists chats, newest first, with type, unread count, and whether they are pinned or archived. |
+| `pending_replies` | Lists chats whose latest message is from someone else in the last few days: candidates for a reply. One-to-one chats only unless asked for groups. |
 | `read_chat` | Reads the latest messages of one chat, optionally between two dates. Media appears as `<image #id>`, `<audio #id>` and so on, followed by any caption. |
 | `search_messages` | Finds messages whose text or caption contains some text, in all chats or in one. |
 | `get_images` | Shows Claude the photos themselves, with sender, time and caption, so you don't have to copy and paste them. |
 | `transcribe_audio` | Turns voice notes into text on your Mac. Needs the optional audio setup. |
+
+## Excluded chats
+
+List chats Claude must never see in `~/.config/whatsapp-desktop-mcp/excluded_chats.txt`, one JID or exact chat name per line (case-insensitive). Text after `#` is a comment. Excluded chats are invisible to every tool: they don't show up in lists or searches, can't be read, and their photos and voice notes can't be opened. The file is read on every call, so changes apply without restarting anything.
+
+```text
+# family
+34600000000@s.whatsapp.net
+Doctor
+```
 
 ## Photos
 
@@ -65,7 +69,7 @@ When Claude needs to see a photo, it calls `get_images` with the ids from `<imag
 Voice notes show up as `<audio #id>`. To let Claude transcribe them, run the installer with `--audio`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/edsonboldrini/whatsapp-desktop-mcp/main/install.sh | sh -s -- --audio
+./install.sh --audio
 ```
 
 This needs [Homebrew](https://brew.sh). It installs `whisper-cpp` and downloads the Whisper small model (488 MB) to `~/.cache/whisper/`. Transcription runs on your Mac; the audio never leaves it. On an Apple Silicon Mac a one-minute voice note takes a few seconds. The first one takes longer while the model loads.
@@ -89,28 +93,24 @@ Messages in your chats come from other people. A message could contain text that
 **Check the install by hand**:
 
 ```sh
-/usr/bin/python3 ~/.local/share/whatsapp-desktop-mcp/server.py --check
+/usr/bin/python3 server.py --check
 ```
 
 ## Update and uninstall
 
-To update, run the install command again.
+To update, review the upstream changes before taking them (`git fetch upstream && git diff main upstream/main`), merge what you trust, and run `./install.sh` again.
 
 To uninstall:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/edsonboldrini/whatsapp-desktop-mcp/main/install.sh | sh -s -- --uninstall
+./install.sh --uninstall
 ```
 
-This removes the server from Claude Code and Claude Desktop and deletes its files and cached transcripts. The Whisper model stays in `~/.cache/whisper/`; delete it by hand if nothing else uses it.
+This removes the server from Claude Code and Claude Desktop and deletes cached transcripts. The checkout stays. The Whisper model stays in `~/.cache/whisper/`; delete it by hand if nothing else uses it.
 
 ## How it works
 
 WhatsApp for Mac stores your chats in a SQLite database at `~/Library/Group Containers/group.net.whatsapp.WhatsApp.shared/ChatStorage.sqlite`. `server.py` is an [MCP](https://modelcontextprotocol.io) server that Claude starts when it needs it. It opens that file in read-only mode and answers Claude's tool calls with text and, for photos, images. It only works with the native WhatsApp for Mac app, not WhatsApp Web.
-
-### ZapFast
-
-If you use ZapFast, pass `source: "zapfast"` to `list_chats`, `read_chat` or `search_messages` to read its archive instead. ZapFast keeps its own copy of your history, which can be newer than WhatsApp for Mac's, and it shows each group sender's phone number. Its archive is encrypted with SQLCipher, so this needs the `sqlcipher` CLI (`brew install sqlcipher`). The key comes from the macOS Keychain: the first time, macOS asks whether `security` may read it, so click Always Allow. The server opens the archive read-only and passes the key on stdin, never on the command line. `get_images` and `transcribe_audio` work only with WhatsApp for Mac.
 
 ### Why not WhatsApp Web?
 
